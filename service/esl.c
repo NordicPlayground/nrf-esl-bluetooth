@@ -181,13 +181,14 @@ static void disconnected(struct bt_conn *conn, uint8_t reason)
 			if (reason == BT_HCI_ERR_AUTH_FAIL &&
 			    atomic_test_bit(&esl_obj_l->basic_state, ESL_SYNCHRONIZED)) {
 				break;
-			} else if (esl_is_configuring_state(esl_obj_l)) {
+			} else if (esl_obj_l->esl_state == SM_UPDATING) {
 				esl_obj_l->esl_sm_timeout_update_needed = false;
 				bt_esl_state_transition(SM_UNSYNCHRONIZED);
 				/** When link loss occurs before configuration of the ESL has been
 				 * completed, the ESL reverts to the Unassociated state. ESL starts
 				 * advertising
 				 **/
+				esl_stop_sync_pawr();
 			} else if (esl_obj_l->esl_state == SM_CONFIGURING ||
 				   esl_obj_l->esl_state == SM_UNASSOCIATED) {
 				bt_esl_state_transition(SM_UNASSOCIATED);
@@ -846,7 +847,7 @@ bool esl_is_configuring_state(struct bt_esls *esl_obj)
 			  atomic_test_bit(&esl_obj->configuring_state, ESL_ABS_TIME_SET_BIT);
 
 	LOG_DBG("configuring_state %ld", atomic_get(&esl_obj->configuring_state));
-	if (configured) {
+	if (configured && (esl_obj_l->esl_state != SM_UPDATING)) {
 		LOG_DBG("All data needed for configuring is set");
 		printk("#CONFIGURED:1\n");
 		bt_esl_state_transition(SM_CONFIGURING);
@@ -865,10 +866,11 @@ void esl_stop_sync_pawr(void)
 	if (err) {
 		LOG_ERR("bt_le_per_adv_sync_delete failed (err %d)", err);
 	}
-
-	err = bt_le_per_adv_sync_delete(pawr_sync);
-	if (err) {
-		LOG_ERR("bt_le_per_adv_sync_delete failed (err %d)", err);
+	if (pawr_sync != NULL) {
+		err = bt_le_per_adv_sync_delete(pawr_sync);
+		if (err) {
+			LOG_ERR("bt_le_per_adv_sync_delete failed (err %d)", err);
+		}
 	}
 }
 
