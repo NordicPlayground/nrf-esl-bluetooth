@@ -46,11 +46,15 @@ static struct bt_le_per_adv_sync_transfer_param past_param;
 static struct bt_le_per_adv_sync *pawr_sync;
 static uint8_t sync_count;
 static uint8_t response_slot_delay;
+/** Only one PAwR report is handled at a time; the work owns a copy of it, because the host
+ *  buffer passed to recv_cb() is only valid until the callback returns.
+ */
 static struct esl_pawr_sync_work_info {
 	struct k_work work;
 	struct net_buf_simple buf;
 	uint16_t periodic_event_counter;
 	uint8_t subevent;
+	uint8_t data[ESL_EAD_PAYLOAD_MAX_LEN];
 } esl_pawr_sync_work;
 
 /** ESL service State Machine */
@@ -607,9 +611,16 @@ static void recv_cb(struct bt_le_per_adv_sync *sync,
 		info->cte_type, buf->len);
 	LOG_DBG("rsp evt %d sub %d len %d", info->periodic_event_counter, info->subevent, buf->len);
 
+	if (buf->len > ESL_EAD_PAYLOAD_MAX_LEN) {
+		LOG_WRN("PAwR report too long %u", buf->len);
+		return;
+	}
+
+	/* Copy everything the work needs: host owns buf after this callback returns */
 	esl_pawr_sync_work.periodic_event_counter = info->periodic_event_counter;
 	esl_pawr_sync_work.subevent = info->subevent;
-	net_buf_simple_init_with_data(&esl_pawr_sync_work.buf, buf->data, buf->len);
+	memcpy(esl_pawr_sync_work.data, buf->data, buf->len);
+	net_buf_simple_init_with_data(&esl_pawr_sync_work.buf, esl_pawr_sync_work.data, buf->len);
 	k_work_submit_to_queue(&pawr_work_q, &esl_pawr_sync_work.work);
 }
 static struct bt_le_per_adv_sync_cb sync_callbacks = {
@@ -2244,6 +2255,11 @@ static void esl_pawr_sync_work_fn(struct k_work *work)
 	size_t esl_payload_len;
 	int err;
 
+	if (pawr_work->buf.len < AD_HEADER_LEN) {
+		LOG_WRN("PAwR report too short %u", pawr_work->buf.len);
+		return;
+	}
+
 	esl_payload_len = BT_EAD_DECRYPTED_PAYLOAD_SIZE(pawr_work->buf.len) - AD_HEADER_LEN;
 	(void)net_buf_simple_pull_le16(&pawr_work->buf);
 	err = bt_ead_decrypt(esl_obj_l->esl_chrc.esl_ap_key.key.session_key,
@@ -2274,7 +2290,6 @@ static void woker_init(void)
 	k_work_init(&esl_ecp_work.work, ecp_command_handler);
 	esl_setup_pawr_sync();
 	k_work_init(&esl_pawr_sync_work.work, esl_pawr_sync_work_fn);
-	esl_pawr_sync_work.buf = ecp_net_buf;
 	led_dwork_init(esl_obj_l);
 	display_dwork_init(esl_obj_l);
 	k_work_init_delayable(&esl_state_timeout_work.work, esl_state_timeout_work_fn);
