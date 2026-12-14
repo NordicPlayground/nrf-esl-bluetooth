@@ -46,16 +46,17 @@ static struct bt_le_per_adv_sync_transfer_param past_param;
 static struct bt_le_per_adv_sync *pawr_sync;
 static uint8_t sync_count;
 static uint8_t response_slot_delay;
-/** Only one PAwR report is handled at a time; the work owns a copy of it, because the host
- *  buffer passed to recv_cb() is only valid until the callback returns.
- */
-static struct esl_pawr_sync_work_info {
-	struct k_work work;
-	struct net_buf_simple buf;
+#define ESL_PAWR_SYNC_MSGQ_SIZE 4
+
+struct esl_pawr_sync_report {
 	uint16_t periodic_event_counter;
+	uint16_t len;
 	uint8_t subevent;
 	uint8_t data[ESL_EAD_PAYLOAD_MAX_LEN];
-} esl_pawr_sync_work;
+};
+
+K_MSGQ_DEFINE(esl_pawr_sync_msgq, sizeof(struct esl_pawr_sync_report), ESL_PAWR_SYNC_MSGQ_SIZE, 4);
+static struct k_work esl_pawr_sync_work;
 
 /** ESL service State Machine */
 static struct esl_sm_object sm_obj;
@@ -103,7 +104,8 @@ static void ecp_response_handler(struct bt_esls *esl_obj, enum esl_ecp_command_s
 static void led_dwork_reset(uint8_t idx);
 static void display_dwork_reset(uint8_t idx);
 
-static int set_pawr_response(struct net_buf_simple *buf, int8_t rsp_slot_id)
+static int set_pawr_response(struct net_buf_simple *buf, int8_t rsp_slot_id,
+			     uint16_t periodic_event_counter, uint8_t subevent)
 {
 	int err = 0;
 
@@ -116,9 +118,9 @@ static int set_pawr_response(struct net_buf_simple *buf, int8_t rsp_slot_id)
 		pa_rsp.len = esl_compose_ad_data(pa_rsp.data, buf->data, buf->len,
 						 esl_obj_l->esl_chrc.esl_randomizer,
 						 esl_obj_l->esl_chrc.esl_rsp_key);
-		param.request_event = esl_pawr_sync_work.periodic_event_counter;
-		param.request_subevent = esl_pawr_sync_work.subevent;
-		param.response_subevent = esl_pawr_sync_work.subevent;
+		param.request_event = periodic_event_counter;
+		param.request_subevent = subevent;
+		param.response_subevent = subevent;
 		param.response_slot = rsp_slot_id;
 		err = bt_le_per_adv_set_response_data(pawr_sync, &param, &pa_rsp);
 	}
@@ -458,7 +460,8 @@ void bt_esl_state_transition(uint8_t state)
 }
 
 /* Parsing PA packet */
-static void esl_parse_sync_packet(struct net_buf_simple *buf)
+static void esl_parse_sync_packet(struct net_buf_simple *buf, uint16_t periodic_event_counter,
+				  uint8_t subevent)
 {
 	uint8_t op_code, cp_tag, cp_len, esl_id, cur = 0;
 	uint8_t payload_len;
@@ -521,7 +524,7 @@ static void esl_parse_sync_packet(struct net_buf_simple *buf)
 		}
 	}
 
-	set_pawr_response(&ecp_rsp_net_buf, rsp_slot);
+	set_pawr_response(&ecp_rsp_net_buf, rsp_slot, periodic_event_counter, subevent);
 	LOG_INF("tlv counts %d rsp_slot %d", tlv_slot, rsp_slot);
 }
 
@@ -616,12 +619,22 @@ static void recv_cb(struct bt_le_per_adv_sync *sync,
 		return;
 	}
 
-	/* Copy everything the work needs: host owns buf after this callback returns */
-	esl_pawr_sync_work.periodic_event_counter = info->periodic_event_counter;
-	esl_pawr_sync_work.subevent = info->subevent;
-	memcpy(esl_pawr_sync_work.data, buf->data, buf->len);
-	net_buf_simple_init_with_data(&esl_pawr_sync_work.buf, esl_pawr_sync_work.data, buf->len);
-	k_work_submit_to_queue(&pawr_work_q, &esl_pawr_sync_work.work);
+	/* Queue a self-contained copy: host owns buf after this callback returns,
+	 * and a subsequent report must not overwrite one still being processed.
+	 */
+	struct esl_pawr_sync_report report = {
+		.periodic_event_counter = info->periodic_event_counter,
+		.len = buf->len,
+		.subevent = info->subevent,
+	};
+
+	memcpy(report.data, buf->data, buf->len);
+	if (k_msgq_put(&esl_pawr_sync_msgq, &report, K_NO_WAIT) != 0) {
+		LOG_WRN("PAwR report queue full, dropping event %u", info->periodic_event_counter);
+		return;
+	}
+
+	k_work_submit_to_queue(&pawr_work_q, &esl_pawr_sync_work);
 }
 static struct bt_le_per_adv_sync_cb sync_callbacks = {
 	.synced = sync_cb, .term = term_cb, .recv = recv_cb};
@@ -2249,38 +2262,44 @@ void bt_esl_disconnect(void)
 
 static void esl_pawr_sync_work_fn(struct k_work *work)
 {
-	struct esl_pawr_sync_work_info *pawr_work =
-		CONTAINER_OF(work, struct esl_pawr_sync_work_info, work);
+	ARG_UNUSED(work);
+
+	struct esl_pawr_sync_report report;
+	struct net_buf_simple buf;
 	uint8_t decrypted_data[ESL_ENCRTYPTED_DATA_MAX_LEN];
 	size_t esl_payload_len;
 	int err;
 
-	if (pawr_work->buf.len < AD_HEADER_LEN) {
-		LOG_WRN("PAwR report too short %u", pawr_work->buf.len);
-		return;
-	}
+	while (k_msgq_get(&esl_pawr_sync_msgq, &report, K_NO_WAIT) == 0) {
+		if (report.len < AD_HEADER_LEN) {
+			LOG_WRN("PAwR report too short %u", report.len);
+			continue;
+		}
 
-	esl_payload_len = BT_EAD_DECRYPTED_PAYLOAD_SIZE(pawr_work->buf.len) - AD_HEADER_LEN;
-	(void)net_buf_simple_pull_le16(&pawr_work->buf);
-	err = bt_ead_decrypt(esl_obj_l->esl_chrc.esl_ap_key.key.session_key,
-			     esl_obj_l->esl_chrc.esl_ap_key.key.iv, pawr_work->buf.data,
-			     pawr_work->buf.len, decrypted_data);
-	if (err != 0) {
-		LOG_ERR("Decrypt EAD (err %d)", err);
-		return;
-	}
+		net_buf_simple_init_with_data(&buf, report.data, report.len);
+		esl_payload_len = BT_EAD_DECRYPTED_PAYLOAD_SIZE(buf.len) - AD_HEADER_LEN;
+		(void)net_buf_simple_pull_le16(&buf);
+		err = bt_ead_decrypt(esl_obj_l->esl_chrc.esl_ap_key.key.session_key,
+				     esl_obj_l->esl_chrc.esl_ap_key.key.iv, buf.data, buf.len,
+				     decrypted_data);
+		if (err != 0) {
+			LOG_ERR("Decrypt EAD (err %d)", err);
+			continue;
+		}
 
-	net_buf_simple_init_with_data(&pawr_work->buf, decrypted_data, esl_payload_len);
+		net_buf_simple_init_with_data(&buf, decrypted_data, esl_payload_len);
 
-	if (pawr_work->buf.len != 0) {
-		esl_parse_sync_packet(&pawr_work->buf);
-		/** Renew esl state timeout work item when received valid ESL sync packet */
-		esl_state_timeout_work.mode = ESL_UNSYNCED_TIMEOUT_MODE;
-		LOG_INF("Renew unsycned timeout %d seconds", CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT);
-		k_work_reschedule(&esl_state_timeout_work.work,
-				  K_SECONDS(CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT));
-	} else {
-		LOG_DBG("Empty PAwR packet");
+		if (buf.len != 0) {
+			esl_parse_sync_packet(&buf, report.periodic_event_counter, report.subevent);
+			/** Renew esl state timeout work item when received valid ESL sync packet */
+			esl_state_timeout_work.mode = ESL_UNSYNCED_TIMEOUT_MODE;
+			LOG_INF("Renew unsycned timeout %d seconds",
+				CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT);
+			k_work_reschedule(&esl_state_timeout_work.work,
+					  K_SECONDS(CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT));
+		} else {
+			LOG_DBG("Empty PAwR packet");
+		}
 	}
 }
 
@@ -2289,7 +2308,7 @@ static void woker_init(void)
 	k_work_init_delayable(&esl_adv_work.work, esl_advertising_fn);
 	k_work_init(&esl_ecp_work.work, ecp_command_handler);
 	esl_setup_pawr_sync();
-	k_work_init(&esl_pawr_sync_work.work, esl_pawr_sync_work_fn);
+	k_work_init(&esl_pawr_sync_work, esl_pawr_sync_work_fn);
 	led_dwork_init(esl_obj_l);
 	display_dwork_init(esl_obj_l);
 	k_work_init_delayable(&esl_state_timeout_work.work, esl_state_timeout_work_fn);
