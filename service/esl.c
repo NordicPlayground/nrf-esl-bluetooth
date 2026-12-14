@@ -36,8 +36,22 @@ static struct esl_ecp_work_info {
 
 static struct esl_state_timeout_work_info {
 	struct k_work_delayable work;
-	enum esl_timeout_mode mode;
+	atomic_t armed;
 } esl_state_timeout_work;
+
+static void esl_state_timeout_cancel(void)
+{
+	atomic_set(&esl_state_timeout_work.armed, ESL_TIMEOUT_MODE_NONE);
+	(void)k_work_cancel_delayable(&esl_state_timeout_work.work);
+}
+
+static void esl_state_timeout_restart(enum esl_timeout_mode mode, k_timeout_t delay)
+{
+	atomic_set(&esl_state_timeout_work.armed, ESL_TIMEOUT_MODE_NONE);
+	(void)k_work_cancel_delayable(&esl_state_timeout_work.work);
+	atomic_set(&esl_state_timeout_work.armed, mode);
+	(void)k_work_schedule(&esl_state_timeout_work.work, delay);
+}
 
 static int64_t abs_time_anchor;
 uint32_t sync_timeout_count;
@@ -245,7 +259,7 @@ static void esl_init_provisioned_data(void)
 {
 	esl_obj_l->esl_chrc.esl_addr = 0x8000;
 	esl_obj_l->esl_chrc.connect_from = ACL_NOT_CONNECTED;
-	esl_state_timeout_work.mode = ESL_UNASSOCIATED_TIMEOUT_MODE;
+	esl_state_timeout_cancel();
 	memset(esl_obj_l->esl_chrc.esl_ap_key.key_v, 0, EAD_KEY_MATERIAL_LEN);
 	memset(esl_obj_l->esl_chrc.esl_randomizer, 0, EAD_RANDOMIZER_LEN);
 	memset(esl_obj_l->esl_chrc.esl_rsp_key.key_v, 0, EAD_KEY_MATERIAL_LEN);
@@ -347,11 +361,10 @@ void sm_synchronized_entry(void *obj)
 	/* Explicity stop adv since TAG has 2 BT_CONN context */
 	bt_esl_adv_stop();
 	if (esl_obj_l->esl_sm_timeout_update_needed) {
-		/** Reschedule esl state timeout work item when entering sync state */
-		esl_state_timeout_work.mode = ESL_UNSYNCED_TIMEOUT_MODE;
+		/** Arm esl state timeout work item when entering sync state */
 		LOG_INF("Set unsynced timeout %d seconds", CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT);
-		k_work_reschedule(&esl_state_timeout_work.work,
-				  K_SECONDS(CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT));
+		esl_state_timeout_restart(ESL_UNSYNCED_TIMEOUT_MODE,
+					  K_SECONDS(CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT));
 	}
 }
 
@@ -383,7 +396,7 @@ void sm_updating_entry(void *obj)
 	sync_count = 0;
 	/** Cancel esl state timeout work item when entering updating state */
 	LOG_INF("Cancel unassociated timeout");
-	k_work_cancel_delayable(&esl_state_timeout_work.work);
+	esl_state_timeout_cancel();
 }
 
 enum smf_state_result sm_updating_run(void *obj)
@@ -413,11 +426,10 @@ void sm_unsynchronized_entry(void *obj)
 	bt_esl_adv_start(ESL_ADV_DEMO);
 	atomic_clear_bit(&esl_obj_l->basic_state, ESL_SYNCHRONIZED);
 	if (esl_obj_l->esl_sm_timeout_update_needed) {
-		/** Renew esl state timeout work item when entering unsynced state */
-		esl_state_timeout_work.mode = ESL_UNASSOCIATED_TIMEOUT_MODE;
+		/** Arm esl state timeout work item when entering unsynced state */
 		LOG_INF("set unassociated timeout %d seconds", CONFIG_BT_ESL_UNASSOCIATED_TIMEOUT);
-		k_work_reschedule(&esl_state_timeout_work.work,
-				  K_SECONDS(CONFIG_BT_ESL_UNASSOCIATED_TIMEOUT));
+		esl_state_timeout_restart(ESL_UNASSOCIATED_TIMEOUT_MODE,
+					  K_SECONDS(CONFIG_BT_ESL_UNASSOCIATED_TIMEOUT));
 	}
 }
 
@@ -673,9 +685,12 @@ static void esl_state_timeout_work_fn(struct k_work *work)
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct esl_state_timeout_work_info *info =
 		CONTAINER_OF(dwork, struct esl_state_timeout_work_info, work);
+	atomic_val_t mode = atomic_set(&info->armed, ESL_TIMEOUT_MODE_NONE);
 
 	/* Check if need to change to unsynchronized */
-	switch (info->mode) {
+	switch (mode) {
+	case ESL_TIMEOUT_MODE_NONE:
+		return;
 	case ESL_UNSYNCED_TIMEOUT_MODE:
 		/* transit to unsync and advertising */
 		LOG_INF("Sync timeout\n");
@@ -693,7 +708,7 @@ static void esl_state_timeout_work_fn(struct k_work *work)
 
 		break;
 	default:
-		LOG_WRN("No such timeout mode %d", info->mode);
+		LOG_WRN("No such timeout mode %ld", (long)mode);
 		break;
 	}
 }
@@ -2275,10 +2290,21 @@ static void esl_pawr_sync_work_fn(struct k_work *work)
 	if (pawr_work->buf.len != 0) {
 		esl_parse_sync_packet(&pawr_work->buf);
 		/** Renew esl state timeout work item when received valid ESL sync packet */
-		esl_state_timeout_work.mode = ESL_UNSYNCED_TIMEOUT_MODE;
-		LOG_INF("Renew unsycned timeout %d seconds", CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT);
-		k_work_reschedule(&esl_state_timeout_work.work,
-				  K_SECONDS(CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT));
+		if (atomic_cas(&esl_state_timeout_work.armed, ESL_UNSYNCED_TIMEOUT_MODE,
+			       ESL_TIMEOUT_MODE_NONE)) {
+			struct k_work_sync sync;
+
+			(void)k_work_cancel_delayable_sync(&esl_state_timeout_work.work, &sync);
+			if (esl_obj_l->esl_state == SM_SYNCHRONIZED) {
+				LOG_INF("Renew unsycned timeout %d seconds",
+					CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT);
+				atomic_set(&esl_state_timeout_work.armed,
+					   ESL_UNSYNCED_TIMEOUT_MODE);
+				(void)k_work_schedule(
+					&esl_state_timeout_work.work,
+					K_SECONDS(CONFIG_BT_ESL_UNSYNCHRONIZED_TIMEOUT));
+			}
+		}
 	} else {
 		LOG_DBG("Empty PAwR packet");
 	}
