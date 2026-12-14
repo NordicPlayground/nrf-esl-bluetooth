@@ -49,6 +49,7 @@ enum esl_adv_mode {
 
 /** @brief ESL tag timeout mode. **/
 enum esl_timeout_mode {
+	ESL_TIMEOUT_MODE_NONE,
 	ESL_UNSYNCED_TIMEOUT_MODE,
 	ESL_UNASSOCIATED_TIMEOUT_MODE,
 };
