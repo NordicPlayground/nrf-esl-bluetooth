@@ -111,16 +111,23 @@ static int set_pawr_response(struct net_buf_simple *buf, int8_t rsp_slot_id)
 		LOG_INF("All broadcast TLV or no addressed TLV, no need replied");
 	} else {
 		struct bt_le_per_adv_response_params param;
+		int ret;
 
 		LOG_HEXDUMP_DBG(buf->data, buf->len, "set_pawr_response");
-		pa_rsp.len = esl_compose_ad_data(pa_rsp.data, buf->data, buf->len,
-						 esl_obj_l->esl_chrc.esl_randomizer,
-						 esl_obj_l->esl_chrc.esl_rsp_key);
-		param.request_event = esl_pawr_sync_work.periodic_event_counter;
-		param.request_subevent = esl_pawr_sync_work.subevent;
-		param.response_subevent = esl_pawr_sync_work.subevent;
-		param.response_slot = rsp_slot_id;
-		err = bt_le_per_adv_set_response_data(pawr_sync, &param, &pa_rsp);
+		ret = esl_compose_ad_data(pa_rsp.data, buf->data, buf->len,
+					  esl_obj_l->esl_chrc.esl_randomizer,
+					  esl_obj_l->esl_chrc.esl_rsp_key);
+		if (ret < 0) {
+			pa_rsp.len = 0;
+			err = ret;
+		} else {
+			pa_rsp.len = (uint8_t)ret;
+			param.request_event = esl_pawr_sync_work.periodic_event_counter;
+			param.request_subevent = esl_pawr_sync_work.subevent;
+			param.response_subevent = esl_pawr_sync_work.subevent;
+			param.response_slot = rsp_slot_id;
+			err = bt_le_per_adv_set_response_data(pawr_sync, &param, &pa_rsp);
+		}
 	}
 
 	net_buf_simple_remove_mem(buf, buf->len);

@@ -357,27 +357,41 @@ void esl_update_randomizer(uint8_t *randomizer, struct bt_esl_key_material key, 
 	LOG_HEXDUMP_DBG(nonce, EAD_NONCE_LEN, "current Nonce");
 }
 
-uint8_t esl_compose_ad_data(uint8_t *pa_ad_data, uint8_t *esl_payload, uint8_t esl_payload_len,
-			    uint8_t *randomizer, struct bt_esl_key_material key)
+int esl_compose_ad_data(uint8_t *pa_ad_data, uint8_t *esl_payload, uint8_t esl_payload_len,
+			uint8_t *randomizer, struct bt_esl_key_material key)
 {
 	int err = 0;
 	uint8_t out_len;
 	uint8_t nonce[EAD_NONCE_LEN];
 
+	CHECKIF(pa_ad_data == NULL || esl_payload == NULL || randomizer == NULL ||
+		esl_payload_len == 0 || esl_payload_len > ESL_SYNC_PKT_PAYLOAD_MAX_LEN) {
+		LOG_ERR("Invalid parameters for EAD composition (len %u)", esl_payload_len);
+		return -EINVAL;
+	}
+
 	LOG_HEXDUMP_DBG(esl_payload, esl_payload_len, "input payload");
 	esl_update_randomizer(randomizer, key, nonce);
 	memcpy((pa_ad_data + AD_HEADER_LEN + EAD_RANDOMIZER_LEN + AD_HEADER_LEN), esl_payload,
 	       esl_payload_len);
-	(void)esl_generate_ad_data_header(randomizer, pa_ad_data + AD_HEADER_LEN, esl_payload_len);
+	err = esl_generate_ad_data_header(randomizer, pa_ad_data + AD_HEADER_LEN, esl_payload_len);
+	if (err < 0) {
+		memset(pa_ad_data, 0,
+		       AD_HEADER_LEN + EAD_RANDOMIZER_LEN + AD_HEADER_LEN + esl_payload_len);
+		return err;
+	}
+
 	esl_payload_len += AD_HEADER_LEN;
+	out_len = SYNC_PKK_MIN_LEN + esl_payload_len;
 	err = bt_ead_encrypt(key.key.session_key, key.key.iv,
 			     pa_ad_data + AD_HEADER_LEN + EAD_RANDOMIZER_LEN, esl_payload_len,
 			     pa_ad_data + AD_HEADER_LEN);
 	if (err != 0) {
-		LOG_ERR("Error during encryption.\n");
+		LOG_ERR("Error during encryption (err %d)", err);
+		memset(pa_ad_data, 0, out_len);
+		return err;
 	}
 
-	out_len = SYNC_PKK_MIN_LEN + esl_payload_len;
 	pa_ad_data[0] = out_len - sizeof(uint8_t);
 	pa_ad_data[1] = BT_DATA_ENCRYPTED_AD_DATA;
 #if defined(DEBUG_DECRYPT)

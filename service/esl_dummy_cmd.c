@@ -18,6 +18,7 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 	uint8_t buf[ESL_ENCRTYPTED_DATA_MAX_LEN], len;
 	struct bt_esl_client *esl_c_obj = esl_c_get_esl_c_obj();
 	size_t idx;
+	int ret;
 
 	buf[0] = group_id;
 	switch (sync_pkt_type) {
@@ -780,9 +781,15 @@ void esl_dummy_ap_ad_data(uint8_t sync_pkt_type, uint8_t group_id)
 		return;
 	}
 
-	esl_c_obj->sync_buf[group_id].data_len =
-		esl_compose_ad_data(esl_c_obj->sync_buf[group_id].data, buf, len,
-				    esl_c_obj->esl_randomizer, esl_c_obj->esl_ap_key);
+	ret = esl_compose_ad_data(esl_c_obj->sync_buf[group_id].data, buf, len,
+				  esl_c_obj->esl_randomizer, esl_c_obj->esl_ap_key);
+	if (ret < 0) {
+		esl_c_obj->sync_buf[group_id].data_len = 0;
+		esl_c_obj->sync_buf[group_id].status = SYNC_EMPTY;
+		return;
+	}
+
+	esl_c_obj->sync_buf[group_id].data_len = (uint8_t)ret;
 	esl_c_obj->sync_buf[group_id].status = SYNC_READY_TO_PUSH;
 	LOG_HEXDUMP_DBG(esl_c_obj->sync_buf[group_id].data, esl_c_obj->sync_buf[group_id].data_len,
 			"final data");

@@ -418,10 +418,10 @@ void esl_update_randomizer(uint8_t *randomizer, struct bt_esl_key_material key, 
  * @param[in] randomizer The randomizer used in the generation process.
  * @param[in] key The key material used in the generation process.
  *
- * @return The length of the generated EAD.
+ * @return The length of the generated EAD on success, or a negative error code on failure.
  */
-uint8_t esl_compose_ad_data(uint8_t *pa_ad_data, uint8_t *esl_payload, uint8_t esl_payload_len,
-			    uint8_t *randomizer, struct bt_esl_key_material key);
+int esl_compose_ad_data(uint8_t *pa_ad_data, uint8_t *esl_payload, uint8_t esl_payload_len,
+			uint8_t *randomizer, struct bt_esl_key_material key);
 
 /** @brief Unregister a BT OTS client.
  *
