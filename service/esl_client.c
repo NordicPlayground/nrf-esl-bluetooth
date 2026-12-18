@@ -2816,10 +2816,17 @@ int esl_c_push_sync_buf(uint8_t *data, uint8_t data_len, uint8_t group_id)
 
 	if (esl_c_obj_l->sync_buf[group_id].status == SYNC_EMPTY ||
 	    esl_c_obj_l->sync_buf[group_id].status == SYNC_PUSHED) {
+		int ret = esl_compose_ad_data((esl_c_obj_l->sync_buf[group_id].data), data,
+					      data_len, esl_c_obj_l->esl_randomizer,
+					      esl_c_obj_l->esl_ap_key);
+		if (ret < 0) {
+			esl_c_obj_l->sync_buf[group_id].data_len = 0;
+			esl_c_obj_l->sync_buf[group_id].status = SYNC_EMPTY;
+			return ret;
+		}
+
+		esl_c_obj_l->sync_buf[group_id].data_len = (uint8_t)ret;
 		esl_c_obj_l->sync_buf[group_id].status = SYNC_READY_TO_PUSH;
-		esl_c_obj_l->sync_buf[group_id].data_len =
-			esl_compose_ad_data((esl_c_obj_l->sync_buf[group_id].data), data, data_len,
-					    esl_c_obj_l->esl_randomizer, esl_c_obj_l->esl_ap_key);
 		(void)k_work_submit_to_queue(&pawr_work_q, &esl_ap_sync_fill_buf_work.work);
 	} else {
 		err = -EBUSY;
